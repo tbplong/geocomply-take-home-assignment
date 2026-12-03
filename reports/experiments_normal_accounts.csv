@@ -1,0 +1,7 @@
+experiment,pr_auc_overall,pr_auc_normal,pr_auc_normal_std,f2_normal
+current model (baseline),0.9174,0.1299,0.0069,0.1913
+threshold picked on normal accounts,0.9174,0.1299,0.0069,0.1906
+train on normal accounts only,,0.1308,0.0091,0.2113
++ deviation from own account history,0.9252,0.0785,0.0062,0.1265
++ variance of each sensor,0.9173,0.1319,0.0061,0.1786
+"gradient boosting, same features",0.9011,0.0751,0.0101,0.1554
