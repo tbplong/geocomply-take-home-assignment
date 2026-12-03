@@ -32,10 +32,12 @@ def test_good_record():
     ("sensor_payload", '{"baro":{"mean":-1.05,"var":1.275,"n":28},"rot":{"mean":1.68,"var":1.796,"n":58},"', "payload_invalid",
      ["n_sensors", "var_mean", "has_baro"]),
     ("retry_count", "-", "numeric_invalid", ["retry_count"]),
-    ("handshake_ms", None, "numeric_invalid", ["log_handshake_ms"]),
+    ("handshake_ms", "N/A", "numeric_invalid", ["log_handshake_ms"]),
     # Breakage not seen yet.
+    ("handshake_ms", "", "numeric_invalid", ["log_handshake_ms"]),  # empty cell, as csv.DictReader gives it
     ("step_ratio", "0", "numeric_invalid", ["log_step_ratio"]),
     ("sensor_payload", "[1, 2]", "payload_invalid", ["n_sensors"]),
+    ("sensor_payload", '{"gyro":{"mean":0,"var":1e999,"n":3}}', "payload_invalid", ["var_mean"]),  # inf would crash the model
     ("client_ua", "curl/8.0", "ua_unparsed", []),
     ("os_family", "os_b", "ua_mismatch", []),
 ])

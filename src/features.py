@@ -74,11 +74,11 @@ def parse_ua(value):
 def _sensor_features(value):
     """Summaries of the sensor JSON, or None if it is not valid JSON of {sensor: {mean, var, n}}."""
     try:
-        stats = {name: (float(s["var"]), float(s["n"])) for name, s in json.loads(value).items()}
+        stats = {name: (_number(s["var"]), _number(s["n"])) for name, s in json.loads(value).items()}
     except (TypeError, ValueError, KeyError, AttributeError):
         return None
-    if not stats:
-        return None
+    if not stats or any(v is None or n is None for v, n in stats.values()):
+        return None  # empty, or a statistic that is not a finite number (json.loads turns 1e999 into inf)
     variances = [v for v, _ in stats.values()]
     return {
         "n_sensors": len(stats),  # an unknown sensor name still counts here
@@ -118,7 +118,8 @@ def build_features(record):
         **(sensors or {}),
         **(perms or {}),
     }
-    features = {name: NAN if features.get(name) is None else float(features[name]) for name in FEATURES}
+    # Only finite numbers or NaN reach the model (an overflowing sum becomes NaN too): the imputer rejects inf.
+    features = {name: NAN if (x := _number(features.get(name))) is None else x for name in FEATURES}
 
     os_family, channel = _text(record.get("os_family")), _text(record.get("app_build_channel"))
     flags = {

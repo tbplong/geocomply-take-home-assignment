@@ -1,6 +1,6 @@
 # Session risk scoring
 
-Scores app sessions for suspicious activity. Part 1 (the model) is done. The streaming pipeline (Part 2) and the Makefile (Part 3) are in progress.
+Scores app sessions for suspicious activity. Part 1 (the model) and Part 2 (the streaming pipeline) are done. Part 3 (clean-machine checks) is in progress.
 
 ## Part 1: Training
 
@@ -33,7 +33,13 @@ Read the EDA notebook for the decisions and evidence behind it. Connect it to th
 eda.ipynb               EDA: every feature decision, with the evidence behind it
 src/features.py         raw session record -> model features + data-quality flags (used by training and serving)
 src/train.py            grouped cross-validation, threshold choice, final fit, reports
+src/producer.py         replays stream_sessions.csv into Redis
+src/scorer.py           scores the stream (Part 2)
+src/export.py           scored output -> CSV
+src/config.py           settings from environment variables, stream names
 tests/test_features.py  parser tests, including every kind of malformed record found in the stream
+tests/test_scorer.py    scorer tests: broken records are scored, unscorable messages go to dead letters
+Dockerfile, docker-compose.yml, Makefile   the runnable pipeline
 experiments/            attempts to improve normal-account performance (none helped, see below)
 models/model.joblib     trained model + feature list + threshold
 reports/                results.csv, coefficients.csv, evaluation.png, feature_check.png, experiments_normal_accounts.csv
@@ -78,7 +84,7 @@ The full list of the 32 model inputs and where each comes from is in `eda.ipynb`
 
 **Model:** median imputation with a missing-value indicator → standardisation → logistic regression with scikit-learn defaults and no tuning. Gradient boosting on the same features did worse on unseen accounts, especially normal ones (see "What I tried"), so I kept the simpler model.
 
-**Bad records:** `src/features.py` never raises. A field that cannot be parsed becomes missing and is imputed with the training median, and a flag records what broke. The stream contains 8 malformed rows of 4 kinds (missing timestamp, truncated JSON, `"-"` as a number, missing `handshake_ms`). Each breaks a single field, so all of them can still be scored.
+**Bad records:** `src/features.py` never raises. A field that cannot be parsed becomes missing and is imputed with the training median, and a flag records what broke. The stream contains 8 malformed rows of 4 kinds (empty timestamp, truncated JSON, `"-"` in `retry_count`, `"N/A"` in `handshake_ms`). Each breaks a single field, so all of them can still be scored.
 
 ### How I evaluated it, and why
 
@@ -138,6 +144,235 @@ None of these helps, so the limit seems to be the information in the data rather
 4. **Dropping time and velocity features** is right for this data, but on real traffic, velocity (bursts of sessions, sudden activity on a quiet account) is a standard fraud signal, so it is the first thing I would revisit.
 5. **The precision floor of 0.5 is my choice, not a business requirement.** It does not change the threshold today.
 
-## The pipeline (Part 2)
+## Part 2: Streaming pipeline
 
-In progress.
+### Choosing the technology
+
+The pipeline has to replay `stream_sessions.csv` as a stream, score every session, survive bad records, and run on a machine that is not mine. The scorer is stateless (Part 1), so it needs no windows or per-account state.
+
+| Option | Strengths | Weaknesses | Needs on the grader's machine |
+|---|---|---|---|
+| Plain Python (file → in-process queue → JSONL) | Simplest, no services | Not a real stream: no acks, retries or lag to measure | Python |
+| HTTP service (FastAPI + replay client) | Familiar request/response | Synchronous, so a slow scorer slows the producer; no queue, retries are hand-written | Python |
+| **Redis Streams** + docker-compose | A real stream: consumer groups, acks, unacknowledged messages kept for retry, measurable lag. Starts in about a second, little code | Not the industry standard; data lives in memory | Docker |
+| Kafka (single node, KRaft) | Industry standard, partitions, durable replay, built for scale | Heavy (JVM, ~1 GB RAM), slow to start, much configuration; overkill for 4,430 rows | Docker |
+| Spark / Flink | Stateful processing, time windows, large scale | Very heavy (JDK), slow to learn and debug; their strength (state) is not needed here | Docker + JDK |
+
+**Choice: Redis Streams with docker-compose.**
+- It is the smallest option that is still a real stream, so it can show what happens to a bad record, a slow consumer and a crashed consumer.
+- Docker makes it run the same on any machine (Part 3).
+- Scoring is stateless, so more throughput only needs more consumers in the same group.
+- At 100x the volume I would swap Redis for Kafka and keep the scoring code unchanged.
+
+### Architecture
+
+```mermaid
+flowchart LR
+    csv["stream_sessions.csv"] --> producer["producer<br/>one message per row<br/>200 rows/s"]
+    producer -->|XADD| sessions[("sessions")]
+    sessions -->|"XREADGROUP<br/>group 'scorers'"| scorer["scorer × N<br/>1. parse each message on its own<br/>2. model once per batch of ≤ 100<br/>3. results + acks in one transaction"]
+    scorer -->|scored| scores[("scores")]
+    scorer -->|"cannot be scored<br/>+ error"| dead[("sessions:dead")]
+    scores -->|make scores| out["output/scores.csv"]
+
+    classDef stream fill:#fde8e8,stroke:#d9534f,color:#000
+    class sessions,scores,dead stream
+```
+
+The red cylinders are Redis streams, all in one Redis container.
+
+| Part | File | What it does |
+|---|---|---|
+| producer | `src/producer.py` | Replays the CSV, one message per row. It sends the raw row and validates nothing, like a real client. |
+| Redis | `docker-compose.yml` | Three streams: `sessions` (input), `scores` (output), `sessions:dead` (messages that could not be scored, with the error). Memory only, so every run starts empty. |
+| scorer | `src/scorer.py` | A member of the consumer group `scorers`: each message goes to exactly one scorer. |
+| export | `src/export.py` | Writes the `scores` stream to CSV. |
+
+Each scored session has:
+- `session_id`, `account_id`;
+- `risk_score`, and `alert` = 1 when the score is at least the 0.249 threshold;
+- `flags`: the broken fields, empty when the record is clean;
+- `latency_ms`: time from entering Redis to being scored;
+- `model_version`: when the model was trained.
+
+**Design decisions:**
+- **One parser for training and serving.** The scorer calls the same `build_features` as `src/train.py`, so features cannot drift between the two.
+- **A bad message is isolated.** A broken field is imputed and named in `flags`. A message that cannot be scored at all (not JSON, no `session_id`) goes to `sessions:dead` with the error, and the rest of its batch is scored.
+- **Micro-batches.** Measured in the container on my machine (Windows 11, Docker Desktop):
+  - one model call per session: 2.6 ms, so one scorer manages at most ~380 sessions/s;
+  - one call per batch of 100: 0.03 ms per session, so the model stops being the bottleneck;
+  - end to end, with Redis reads and writes: one scorer clears a backlog at ~6,000 sessions/s (scenario 2).
+
+  Absolute numbers will differ on other machines; the ~90x gap for the model call is what matters. One record cannot break the batch call, because the parser only ever produces finite numbers or NaN.
+- **Results and acknowledgements in one Redis transaction.** If a scorer dies, its unacknowledged messages stay in the group and it re-reads them first on restart. No session is lost or scored twice.
+- **Stateless scorer.** Nothing is kept between sessions, so more throughput only needs more scorers in the same group (scenario 4).
+
+**How the model gets into the pipeline:**
+1. `python -m src.train` writes `models/model.joblib`: the fitted pipeline, the feature list, the threshold and the scikit-learn version. The file is committed.
+2. `docker build` copies it into the image next to the code, so an image always pairs a model with the parser it was trained with.
+3. At startup the scorer refuses an artifact whose feature list differs from `src/features.py`, and warns if the scikit-learn version differs.
+4. After retraining, `make run` rebuilds the image.
+
+### Running it
+
+You need:
+- **Docker** with Compose v2 (`docker compose version` should work);
+- **make**;
+- **a Unix shell** such as bash, because the Makefile's commands are written for one. Linux and macOS have it. On Windows, run `make` from Git Bash or WSL, not from PowerShell or cmd.
+
+```bash
+make run
+```
+
+This builds the image (1–2 minutes the first time), starts Redis, the scorer and the replay, then follows the logs. Expect (dates trimmed):
+
+```
+scorer-1    | 16:18:49 scorer INFO model model.joblib loaded (trained 2026-12-03T14:35:46+00:00, alert threshold 0.249)
+scorer-1    | 16:18:49 scorer INFO consuming sessions as scorers/525709995c4e
+scorer-1    | 16:18:51 scorer WARNING session h_001175 scored with broken fields: ts_invalid
+scorer-1    | 16:18:52 scorer INFO progress: scored 1000 (alerts 46, broken fields 1), dead letters 0, waiting in stream 0
+...
+producer-1  | 16:19:09 producer INFO done: replayed 4430 sessions from stream_sessions.csv in 22.2 s
+scorer-1    | 16:19:11 scorer INFO caught up: scored 4430 (alerts 245, broken fields 8), dead letters 0, waiting in stream 0
+```
+
+Ctrl+C stops following the logs only (make prints `Interrupt`); the pipeline keeps running. Then:
+
+```bash
+make status    # stream lengths and the consumer group
+make scores    # export to output/scores.csv
+make down      # stop and delete everything
+```
+
+```
+sessions: 4430
+scores: 4430
+sessions:dead: 0
+consumers: 1
+pending: 0
+lag: 0
+```
+
+```
+session_id,account_id,risk_score,alert,flags,latency_ms,model_version
+h_001023,acct_0029,4e-05,0,,6,2026-12-03T14:35:46+00:00
+h_003359,acct_0130,0.524283,1,,4,2026-12-03T14:35:46+00:00
+h_001175,acct_0017,0.998969,1,ts_invalid,3,2026-12-03T14:35:46+00:00
+```
+
+Settings are environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `REPLAY_RATE` | `200` | Sessions replayed per second; `0` = as fast as possible (`REPLAY_RATE=0 make run`) |
+| `REDIS_URL` | `redis://localhost:6379/0` | Compose sets it to its own Redis |
+| `MODEL_PATH` | `models/model.joblib` | The artifact the scorer loads |
+
+Redis is not published on a host port, so nothing clashes with services already running on your machine.
+
+**Result:**
+- All 4,430 sessions are scored exactly once; 245 (5.5%) raise an alert.
+- The 8 malformed rows are scored and flagged; nothing goes to dead letters.
+- Once the scorer is running, latency on my machine is 3 ms at the median and 5 ms at p99.
+- The first ~430 sessions wait 1–2 s, because the producer starts sending before the scorer has loaded the model. They queue in Redis and are not lost.
+
+### Failure scenarios
+
+Each scenario is one make target. Scenarios 1 and 3 need the pipeline running (`make run` first); scenario 2 restarts it.
+
+#### 1. Bad records: `make demo-bad-record`
+
+Sends three messages: a record with broken fields, a truncated JSON message and a message without data.
+
+```
+scorer WARNING session demo_broken_field scored with broken fields: ts_invalid;payload_invalid;numeric_invalid;ua_unparsed
+scorer ERROR message 1796316359908-0 sent to sessions:dead: JSONDecodeError('Unterminated string starting at: line 1 column 15 (char 14)')
+scorer ERROR message 1796316360190-0 sent to sessions:dead: KeyError('data')
+
+redis-cli XREVRANGE sessions:dead + - COUNT 2       (one of the two entries)
+source_id  1796316359908-0
+error      JSONDecodeError('Unterminated string starting at: line 1 column 15 (char 14)')
+data       {"session_id":"demo_trunc
+
+scorer: Up 22 seconds
+```
+
+**Conclusion:**
+- A record that can still be scored is scored and flagged.
+- One that cannot is kept in `sessions:dead` with its error and the original data, for inspection or replay.
+- The scorer keeps running.
+
+#### 2. The scorer crashes and falls behind: `make demo-lag`
+
+Restarts the pipeline, kills the scorer 6 s into the replay while the producer keeps sending, then starts it again.
+
+```
+--- scorer killed, the replay goes on; sessions wait in Redis:
+sessions: 2530
+scores: 1162
+pending: 1        (read by the scorer, never acknowledged)
+lag: 1369         (not read by anyone yet)
+
+docker compose start scorer
+16:45:42.416 scorer INFO consuming sessions as scorers/d01c6d2a7e28
+16:45:42.607 scorer INFO progress: scored 1001 (alerts 62, broken fields 3), dead letters 0, waiting in stream 1103
+16:45:42.779 scorer INFO progress: scored 2001 (alerts 112, broken fields 6), dead letters 0, waiting in stream 138
+16:45:50.439 scorer INFO caught up: scored 3268 (alerts 189, broken fields 7), dead letters 0, waiting in stream 0
+
+--- replay finished: sessions == scores and lag 0 means nothing was lost or scored twice:
+sessions: 4430
+scores: 4430
+pending: 0
+lag: 0
+```
+
+**Conclusion:**
+- While no scorer runs, sessions wait in Redis.
+- On restart the scorer first re-reads the message it held when it was killed, then clears the backlog at ~6,000 sessions/s (1,000 in 0.17 s).
+- The counts match at the end: 1,162 + 3,268 = 4,430, so nothing was lost or duplicated.
+
+#### 3. The model will not load: `make demo-no-model`
+
+Stops the scorer, sends one session, starts a scorer pointed at a missing model file, then brings the normal scorer back.
+
+```
+scorer CRITICAL cannot load model models/missing.joblib: FileNotFoundError(2, 'No such file or directory'). Exiting; sessions stay queued in Redis.
+--- the scorer exited with code 1
+--- no working scorer: the new session waits (lag 1):
+lag: 1
+docker compose start scorer
+--- working scorer back: lag 0
+lag: 0
+```
+
+**Conclusion:**
+- The scorer fails at startup with a clear error, instead of running without a model or with the wrong one (a model trained on a different feature list is refused the same way).
+- Sessions wait in Redis and are scored once a working scorer is back.
+- Compose restarts a failed scorer (`restart: on-failure`).
+
+#### 4. More scorers: `docker compose up --build --detach --scale scorer=3` (after `make down`)
+
+```
+scorer-1  | scorer INFO caught up: scored 1241 (alerts 70, broken fields 2), dead letters 0, waiting in stream 0
+scorer-3  | scorer INFO caught up: scored 1385 (alerts 73, broken fields 3), dead letters 0, waiting in stream 0
+scorer-2  | scorer INFO caught up: scored 1804 (alerts 102, broken fields 3), dead letters 0, waiting in stream 0
+```
+
+**Conclusion:**
+- The consumer group splits the stream with no code change: 1,241 + 1,385 + 1,804 = 4,430 sessions.
+- 245 alerts in total, the same as with one scorer, and every session is scored once.
+
+### What I would add before production
+
+The pipeline handles the failures above, but it is built for a demo. In order of priority, this is what it lacks to run unattended:
+
+| Area | Present | Before production |
+|---|---|---|
+| Durability | Redis keeps everything in memory: a Redis restart loses queued and scored sessions. Streams are never trimmed. | Redis with append-only persistence on a volume and a replica; trim acknowledged entries. At 100x, Kafka. |
+| Output | `scores` is a Redis stream, exported to CSV by hand. | Write scores to a database keyed by `session_id` (upsert), so a replayed message never creates a duplicate, and let alerting read from there. |
+| Stuck and poison messages | A scorer re-reads its unacknowledged messages only if it restarts under the same name. A message that crashes the process would be retried forever. | `XAUTOCLAIM`, so live scorers take over messages left by a scorer that is gone; dead-letter a message after 3 deliveries. |
+| Monitoring | Logs only. | Metrics for throughput, lag, dead-letter rate and p99 latency, with alerts; health checks; scale scorers on lag. |
+| Drift | Flags are recorded per session, never aggregated. | Track the flag rate per field and the feature and score distributions against training. The alert rate already differs: 5.5% in the stream, 4.7% in cross-validation. |
+| Feedback loop | Nothing happens after scoring. | Join confirmed labels to scores by `session_id` and `model_version`, measure real precision and recall, review the threshold with the business, retrain. |
+| Model release | The model is baked into the image; a new model means a new image. | A model registry; a checksum check before loading, since a joblib file is a pickle and loading an untrusted one runs code; shadow-score a new model before switching. |
+| Security | Redis has no password; it is reachable only inside the compose network. | Redis authentication and TLS, credentials from a secret store. |

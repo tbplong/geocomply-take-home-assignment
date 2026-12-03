@@ -1,0 +1,30 @@
+# Redis, one scorer and a one-shot replay of stream_sessions.csv. Started by `make run` (README, "How to run").
+x-app: &app
+  build: .
+  image: session-scorer:local
+  init: true  # PID 1 that forwards stop signals, so `docker compose down` is instant
+  environment:
+    REDIS_URL: redis://redis:6379/0
+    REPLAY_RATE: ${REPLAY_RATE:-200}
+  depends_on:
+    redis:
+      condition: service_healthy
+
+services:
+  redis:
+    image: redis:7.4.12-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]  # memory only: every run starts empty
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  scorer:
+    <<: *app
+    command: ["python", "-m", "src.scorer"]
+    restart: on-failure
+
+  producer:
+    <<: *app
+    command: ["python", "-m", "src.producer"]
