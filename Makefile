@@ -2,7 +2,7 @@
 .PHONY: help run logs status scores down demo-bad-record demo-lag demo-no-model
 
 help: ## list the targets
-	@grep -E '^[a-z-]+:.*## ' Makefile | sed 's/:.*## /\t/'
+	@awk -F':.*## ' '/^[a-z-]+:.*## /{printf "%-16s %s\n", $$1, $$2}' Makefile
 
 run: ## start Redis, the scorer and the replay from an empty stream, then follow the logs (Ctrl+C stops following only)
 	docker compose down --remove-orphans

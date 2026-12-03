@@ -2,6 +2,54 @@
 
 Scores app sessions for suspicious activity. Part 1 (the model) and Part 2 (the streaming pipeline) are done. Part 3 (clean-machine checks) is in progress.
 
+## How to run
+
+**Install first:**
+- **Docker** with Compose v2, running. On Windows and macOS that means Docker Desktop, started.
+- **git** and **make**. On macOS: `xcode-select --install`. On Windows: `winget install ezwinports.make`.
+- **A Unix shell** for make: Linux and macOS have one. On Windows, run every command below in **Git Bash** (installed with git) or WSL, not in PowerShell or cmd.
+
+Python is not needed: everything runs in containers (Python 3.13.11 inside). The trained model is committed, so nothing is retrained.
+
+**1. Get the code**
+
+```bash
+git clone https://github.com/tbplong/geocomply-take-home-assignment.git
+cd geocomply-take-home-assignment
+```
+
+**2. Start the pipeline**
+
+```bash
+make run
+```
+
+The first run builds the image (1–2 minutes). The pipeline then replays the 4,430 sessions of `stream_sessions.csv` at 200 per second (about 25 s) and follows the logs. It works when the log ends with:
+
+```
+producer-1  | ... producer INFO done: replayed 4430 sessions from stream_sessions.csv in 22.2 s
+scorer-1    | ... scorer INFO caught up: scored 4430 (alerts 245, broken fields 8), dead letters 0, waiting in stream 0
+```
+
+Press Ctrl+C to stop following the logs. The pipeline keeps running.
+
+**3. Check it and get the output**
+
+```bash
+make status    # expect: sessions: 4430, scores: 4430, sessions:dead: 0, pending: 0, lag: 0
+make scores    # expect: wrote output/scores.csv: 4430 sessions
+```
+
+`output/scores.csv` has one row per session: `session_id`, `risk_score`, `alert` and more (see "Running it" in Part 2).
+
+**4. Stop**
+
+```bash
+make down      # stops everything and deletes the stream data
+```
+
+`make help` lists every target, including the failure demos in Part 2. To retrain or run the tests without Docker, see Part 1.
+
 ## Part 1: Training
 
 Built and tested with **Python 3.13.11**. Dependencies come in two fully pinned files:
@@ -30,7 +78,7 @@ f2_mean              0.8694           0.1913
 ...
 ```
 
-Read the EDA notebook for the decisions and evidence behind it. Connect it to the .venv kernel to reproduce the results.
+### Read the EDA notebook for the details, decisions and evidence behind it. Connect it to the .venv kernel to reproduce the results.
 
 ## Repository layout
 
@@ -233,10 +281,7 @@ Each scored session has:
 
 ### Running it
 
-You need:
-- **Docker** with Compose v2 (`docker compose version` should work);
-- **make**;
-- **a Unix shell** such as bash, because the Makefile's commands are written for one. Linux and macOS have it. On Windows, run `make` from Git Bash or WSL, not from PowerShell or cmd.
+Prerequisites are listed in "How to run" at the top.
 
 ```bash
 make run
