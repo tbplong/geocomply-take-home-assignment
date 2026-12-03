@@ -1,0 +1,6 @@
+# Optional: the tests and the notebooks. Not needed to run the pipeline or to retrain.
+# Edit here, then regenerate the lock with the uv command at the top of requirements-optional.txt.
+-c requirements.txt
+ipykernel==7.4.0
+nbconvert==7.17.2
+pytest==9.2.0

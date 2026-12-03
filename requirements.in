@@ -1,0 +1,8 @@
+# The pipeline (producer, scorer, export) and training (src/train.py). The Docker image installs only this.
+# Edit here, then regenerate the lock with the uv command at the top of requirements.txt.
+pandas==3.1.2
+numpy==2.5.5
+scikit-learn==1.9.1  # must match the version models/model.joblib was saved with
+joblib==1.6.0
+redis==8.2.0
+matplotlib==3.11.2  # training plots in reports/

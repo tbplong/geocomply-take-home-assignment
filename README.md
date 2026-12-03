@@ -4,12 +4,17 @@ Scores app sessions for suspicious activity. Part 1 (the model) and Part 2 (the 
 
 ## Part 1: Training
 
-Built and tested with **Python 3.13.11**.
+Built and tested with **Python 3.13.11**. Dependencies come in two fully pinned files:
+
+- `requirements.txt`: what the pipeline and training need (pandas, numpy, scikit-learn, joblib, redis, matplotlib). The Docker image installs only this file.
+- `requirements-optional.txt`: only needed to run the tests or open the notebooks (pytest, Jupyter kernel, nbconvert).
+- Both are lock files generated from `requirements.in` and `requirements-optional.in`, which hold the direct dependencies. To change a version, edit the `.in` file, then rerun the `uv pip compile` command printed at the top of the lock file.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
+pip install -r requirements.txt -r requirements-optional.txt
+python -m pytest                     # 21 tests
 python -m src.train
 ```
 
@@ -30,19 +35,32 @@ Read the EDA notebook for the decisions and evidence behind it. Connect it to th
 ## Repository layout
 
 ```
-eda.ipynb               EDA: every feature decision, with the evidence behind it
-src/features.py         raw session record -> model features + data-quality flags (used by training and serving)
-src/train.py            grouped cross-validation, threshold choice, final fit, reports
-src/producer.py         replays stream_sessions.csv into Redis
-src/scorer.py           scores the stream (Part 2)
-src/export.py           scored output -> CSV
-src/config.py           settings from environment variables, stream names
-tests/test_features.py  parser tests, including every kind of malformed record found in the stream
-tests/test_scorer.py    scorer tests: broken records are scored, unscorable messages go to dead letters
-Dockerfile, docker-compose.yml, Makefile   the runnable pipeline
-experiments/            attempts to improve normal-account performance (none helped, see below)
-models/model.joblib     trained model + feature list + threshold
-reports/                results.csv, coefficients.csv, evaluation.png, feature_check.png, experiments_normal_accounts.csv
+.
+├── eda.ipynb                  EDA: every feature decision, with the evidence behind it
+├── sessions_train.csv         training data
+├── stream_sessions.csv        the sessions the pipeline replays
+├── src/
+│   ├── features.py            raw session record -> model features + data-quality flags (training and serving)
+│   ├── train.py               grouped cross-validation, threshold choice, final fit, reports
+│   ├── producer.py            replays stream_sessions.csv into Redis
+│   ├── scorer.py              scores the stream (Part 2)
+│   ├── export.py              scored output -> CSV
+│   └── config.py              settings from environment variables, stream names
+├── tests/
+│   ├── test_features.py       parser tests, including every kind of malformed record found in the stream
+│   └── test_scorer.py         scorer tests: broken records are scored, unscorable messages go to dead letters
+├── experiments/
+│   └── normal_accounts.py     attempts to improve normal-account performance (none helped, see below)
+├── models/
+│   └── model.joblib           trained model + feature list + threshold
+├── reports/                   results.csv, coefficients.csv, evaluation.png, feature_check.png, experiments_normal_accounts.csv
+├── Dockerfile                 one image for the producer and the scorer
+├── docker-compose.yml         Redis + scorer + producer
+├── Makefile                   run, status, scores, down and the failure demos
+├── requirements.in            direct dependencies of the pipeline and training
+├── requirements.txt           lock generated from requirements.in (the Docker image installs this)
+├── requirements-optional.in   direct dependencies of the tests and notebooks
+└── requirements-optional.txt  lock generated from requirements-optional.in
 ```
 
 ## The model
