@@ -1,0 +1,6 @@
+# Runtime deps (training + pipeline). Built and tested on Python 3.13.11.
+# shortcut: top-level pins only; generate a full lock (uv pip compile) once the pipeline deps are final.
+pandas==3.1.2
+numpy==2.5.5
+scikit-learn==1.9.1
+joblib==1.6.0
