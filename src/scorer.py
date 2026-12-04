@@ -12,6 +12,7 @@ Reads up to BATCH messages at a time: each message is parsed on its own, the mod
 """
 import json
 import logging
+import math
 import socket
 import sys
 import time
@@ -25,9 +26,13 @@ import sklearn
 from src.config import DEAD_LETTERS, GROUP, MODEL_PATH, REDIS_URL, SCORES, SESSIONS
 from src.features import FEATURES, _text, build_features
 
-OUTPUT_COLUMNS = ["session_id", "account_id", "risk_score", "alert", "flags", "latency_ms", "model_version"]
+OUTPUT_COLUMNS = ["session_id", "account_id", "risk_score", "alert", "alert_reason", "flags", "latency_ms", "model_version"]
 BATCH = 100
 REPORT_EVERY = 1000
+# Fail closed: imputed medians look like normal traffic, so a record missing several model inputs would get a
+# low score (a stripped record would pass). Above MAX_IMPUTED such inputs it is alerted for review instead.
+MAX_IMPUTED = 1
+NATURALLY_MISSING = {"sensor_consistency"}  # missing in 4% of training sessions; every other input never is
 
 log = logging.getLogger("scorer")
 
@@ -53,6 +58,14 @@ def parse(fields):
     return session_id, _text(record.get("account_id")) or "", features, flags
 
 
+def alert_reason(risk, features, threshold):
+    """"broken_record" if too many inputs had to be imputed to trust the score, "risk" above the threshold, else ""."""
+    imputed = sum(math.isnan(x) for name, x in features.items() if name not in NATURALLY_MISSING)
+    if imputed > MAX_IMPUTED:
+        return "broken_record"
+    return "risk" if risk >= threshold else ""
+
+
 def score_batch(artifact, messages):
     """Split [(message_id, fields)] into scored outputs and dead letters, both as [(message_id, record)]."""
     parsed, dead = [], []
@@ -67,15 +80,19 @@ def score_batch(artifact, messages):
     # Safe as one call: build_features only returns finite numbers or NaN.
     risks = artifact["model"].predict_proba(pd.DataFrame([p[3] for p in parsed], columns=FEATURES))[:, 1]
     now_ms = int(time.time() * 1000)
-    scored = [(msg_id, {
-        "session_id": session_id,
-        "account_id": account_id,
-        "risk_score": round(float(risk), 6),
-        "alert": int(risk >= artifact["threshold"]),
-        "flags": ";".join(name for name, raised in flags.items() if raised),
-        "latency_ms": now_ms - int(msg_id.split("-")[0]),  # since the message entered Redis
-        "model_version": artifact["trained_at"],
-    }) for (msg_id, session_id, account_id, _, flags), risk in zip(parsed, risks)]
+    scored = []
+    for (msg_id, session_id, account_id, features, flags), risk in zip(parsed, risks):
+        reason = alert_reason(risk, features, artifact["threshold"])
+        scored.append((msg_id, {
+            "session_id": session_id,
+            "account_id": account_id,
+            "risk_score": round(float(risk), 6),
+            "alert": int(reason != ""),
+            "alert_reason": reason,
+            "flags": ";".join(name for name, raised in flags.items() if raised),
+            "latency_ms": now_ms - int(msg_id.split("-")[0]),  # since the message entered Redis
+            "model_version": artifact["trained_at"],
+        }))
     return scored, dead
 
 
@@ -89,12 +106,22 @@ def publish(r, messages, scored, dead, counts):
         tx.xack(SESSIONS, GROUP, *(msg_id for msg_id, _ in messages))
         tx.execute()
     for _, out in scored:
-        if out["flags"]:
+        if out["alert_reason"] == "broken_record":
+            log.warning("session %s too broken to trust its score (%s): alerted for review", out["session_id"], out["flags"])
+        elif out["flags"]:
             log.warning("session %s scored with broken fields: %s", out["session_id"], out["flags"])
     for msg_id, out in dead:
         log.error("message %s sent to %s: %s", msg_id, DEAD_LETTERS, out["error"])
     counts.update(scored=len(scored), alerts=sum(o["alert"] for _, o in scored),
+                  review=sum(o["alert_reason"] == "broken_record" for _, o in scored),
                   flagged=sum(bool(o["flags"]) for _, o in scored), dead=len(dead))
+
+
+def report(r, counts, busy):
+    lag = next((g["lag"] for g in r.xinfo_groups(SESSIONS) if g["name"] == GROUP), None)
+    log.info("%s: scored %d (alerts %d, %d of them broken records; broken fields %d), dead letters %d, waiting in stream %s",
+             "progress" if busy else "caught up",
+             counts["scored"], counts["alerts"], counts["review"], counts["flagged"], counts["dead"], lag)
 
 
 def join_group(r):
@@ -132,10 +159,7 @@ def main():
 
         done = counts["scored"] + counts["dead"]
         if done - reported >= REPORT_EVERY or (not messages and done > reported):
-            lag = next((g["lag"] for g in r.xinfo_groups(SESSIONS) if g["name"] == GROUP), None)
-            log.info("%s: scored %d (alerts %d, broken fields %d), dead letters %d, waiting in stream %s",
-                     "progress" if messages else "caught up",
-                     counts["scored"], counts["alerts"], counts["flagged"], counts["dead"], lag)
+            report(r, counts, busy=bool(messages))
             reported = done
 
 

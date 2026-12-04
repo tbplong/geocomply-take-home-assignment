@@ -36,6 +36,7 @@ def test_good_record():
     # Breakage not seen yet.
     ("handshake_ms", "", "numeric_invalid", ["log_handshake_ms"]),  # empty cell, as csv.DictReader gives it
     ("step_ratio", "0", "numeric_invalid", ["log_step_ratio"]),
+    ("granted_permissions", "", "perms_invalid", ["n_perms", "perm_sms"]),
     ("sensor_payload", "[1, 2]", "payload_invalid", ["n_sensors"]),
     ("sensor_payload", '{"gyro":{"mean":0,"var":1e999,"n":3}}', "payload_invalid", ["var_mean"]),  # inf would crash the model
     ("client_ua", "curl/8.0", "ua_unparsed", []),

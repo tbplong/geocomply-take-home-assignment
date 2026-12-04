@@ -24,7 +24,7 @@ FEATURES = [
     "n_perms", *[f"perm_{p}" for p in PERMISSIONS],
 ]
 # Emitted next to the score, not fed to the model: they are always 0 in training.
-FLAGS = ["ts_invalid", "payload_invalid", "numeric_invalid", "ua_unparsed", "ua_mismatch"]
+FLAGS = ["ts_invalid", "payload_invalid", "perms_invalid", "numeric_invalid", "ua_unparsed", "ua_mismatch"]
 
 # Never missing in training, so missing or unparseable here means a broken record.
 REQUIRED_NUMERIC = ["retry_count", "visible_network_count", "ram_used_ratio", "handshake_ms", "step_ratio"]
@@ -125,6 +125,7 @@ def build_features(record):
     flags = {
         "ts_invalid": int(parse_timestamp(record.get("event_ts")) is None),
         "payload_invalid": int(sensors is None),
+        "perms_invalid": int(perms is None),  # never missing in training
         # A required field missing/unparseable, or a value the log transform cannot take.
         "numeric_invalid": int(any(num[c] is None for c in REQUIRED_NUMERIC)
                                or math.isnan(features["log_handshake_ms"]) or math.isnan(features["log_step_ratio"])),

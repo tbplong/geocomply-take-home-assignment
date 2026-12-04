@@ -23,7 +23,7 @@ scores: ## export the scored output to output/scores.csv
 down: ## stop everything; the stream data is deleted
 	docker compose down --remove-orphans
 
-demo-bad-record: ## (pipeline running) a broken field is scored and flagged; an unreadable message goes to sessions:dead
+demo-bad-record: ## (pipeline running) a record too broken to trust is alerted for review; an unreadable message goes to sessions:dead
 	docker compose exec -T redis redis-cli XADD sessions '*' data '{"session_id":"demo_broken_field","retry_count":"abc"}'
 	docker compose exec -T redis redis-cli XADD sessions '*' data '{"session_id":"demo_trunc'
 	docker compose exec -T redis redis-cli XADD sessions '*' note 'no data field'

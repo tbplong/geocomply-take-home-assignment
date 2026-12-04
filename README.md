@@ -28,7 +28,7 @@ The first run builds the image: it downloads the base images and Python wheels, 
 
 ```
 producer-1  | ... producer INFO done: replayed 4430 sessions from stream_sessions.csv in 22.2 s
-scorer-1    | ... scorer INFO caught up: scored 4430 (alerts 245, broken fields 8), dead letters 0, waiting in stream 0
+scorer-1    | ... scorer INFO caught up: scored 4430 (alerts 247, 2 of them broken records; broken fields 8), dead letters 0, waiting in stream 0
 ```
 
 Press Ctrl+C to stop following the logs. The pipeline keeps running.
@@ -47,7 +47,7 @@ make scores    # expect: wrote output/scores.csv: 4430 sessions
 Run them while the pipeline is up. Part 2, "Failure scenarios", shows the expected output of each.
 
 ```bash
-make demo-bad-record   # a broken record is scored and flagged; an unreadable one goes to sessions:dead
+make demo-bad-record   # a record too broken to trust is alerted for review; an unreadable one goes to sessions:dead
 make demo-lag          # restarts the pipeline, kills the scorer mid-replay: nothing is lost or scored twice
 make demo-no-model     # a scorer whose model will not load exits; the sessions wait in Redis
 ```
@@ -98,7 +98,7 @@ Built and tested with **Python 3.13.11**. Dependencies come in two fully pinned 
 python3 -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -r requirements.txt -r requirements-optional.txt
-python -m pytest                     # 21 tests
+python -m pytest                     # 27 tests
 python -m src.train
 ```
 
@@ -134,10 +134,11 @@ f2_mean              0.8694           0.1913
 │   ├── test_features.py       parser tests, including every kind of malformed record found in the stream
 │   └── test_scorer.py         scorer tests: broken records are scored, unscorable messages go to dead letters
 ├── experiments/
-│   └── normal_accounts.py     attempts to improve normal-account performance (none helped, see below)
+│   ├── normal_accounts.py     attempts to improve normal-account performance (none helped, see below)
+│   └── raw_baseline.py        the same model on the raw columns, to measure what feature engineering adds
 ├── models/
 │   └── model.joblib           trained model + feature list + threshold
-├── reports/                   results.csv, coefficients.csv, evaluation.png, feature_check.png, experiments_normal_accounts.csv
+├── reports/                   results.csv, coefficients.csv, evaluation.png, feature_check.png, experiments_*.csv
 ├── Dockerfile                 image of the producer and the scorer
 ├── docker-compose.yml         Redis + scorer + producer
 ├── .env.example               every setting with its default (copy to .env to change one)
@@ -187,7 +188,7 @@ The full list of the 32 model inputs and where each comes from is in `eda.ipynb`
 
 **Model:** median imputation with a missing-value indicator → standardisation → logistic regression with scikit-learn defaults and no tuning. Gradient boosting on the same features did worse on unseen accounts, especially normal ones (see "What I tried"), so I kept the simpler model.
 
-**Bad records:** `src/features.py` never raises. A field that cannot be parsed becomes missing and is imputed with the training median, and a flag records what broke. The stream contains 8 malformed rows of 4 kinds (empty timestamp, truncated JSON, `"-"` in `retry_count`, `"N/A"` in `handshake_ms`). Each breaks a single field, so all of them can still be scored.
+**Bad records:** `src/features.py` never raises. A field that cannot be parsed becomes missing and is imputed with the training median, and a flag records what broke. The stream contains 8 malformed rows of 4 kinds (empty timestamp, truncated JSON, `"-"` in `retry_count`, `"N/A"` in `handshake_ms`), each breaking a single field. Imputing is safe for one model input but not for many: medians look like normal traffic, so a stripped record would get a low score and pass. The scorer therefore alerts a record with more than one imputed input for review instead of trusting its score (Part 2, "fails closed"). In the stream these are the 2 rows whose sensor payload is truncated.
 
 ### How I evaluated it, and why
 
@@ -214,6 +215,26 @@ The panels show:
 - **Left:** precision-recall curves. The model separates the bad accounts almost perfectly, while on normal accounts precision falls quickly.
 - **Middle:** why the threshold is 0.249. F2 peaks there, well above the precision floor.
 - **Right:** the largest weights (`reports/coefficients.csv`). High handshake time, low sensor consistency, low sensor variance and many retries raise the risk.
+
+### Did the feature engineering help?
+
+To check, `experiments/raw_baseline.py` (`python -m experiments.raw_baseline`) trains the same model, with the same grouped CV and threshold rule, on the raw columns. It only does what the model needs to read each column:
+- numbers stay as they are;
+- the sensor JSON becomes one column per sensor and statistic;
+- permissions and each text column become one 0/1 column per distinct value;
+- the timestamp becomes seconds.
+
+Nothing is derived or dropped, except the identifiers and the label. Results are in `reports/experiments_raw_baseline.csv`, mean ± std over 5 seeds:
+
+| Inputs | Columns | PR-AUC overall | PR-AUC normal accounts | F2 overall | F2 normal accounts |
+|---|---|---|---|---|---|
+| Raw columns | 2,188 | 0.881 ± 0.009 | 0.068 ± 0.011 | 0.83 | 0.15 |
+| Raw, without the `client_ua` columns | 60 | 0.905 ± 0.006 | 0.119 ± 0.007 | 0.85 | 0.16 |
+| **Engineered (`src/features.py`)** | **31** | **0.917 ± 0.003** | **0.130 ± 0.007** | **0.87** | **0.19** |
+
+- **The engineered features win on every measure, with 1/70 of the columns.** PR-AUC on normal accounts almost doubles (0.068 → 0.130), and the results vary less between seeds.
+- **Most of the gain on normal accounts comes from leaving out an account fingerprint.** 2,128 of the raw columns are distinct `client_ua` strings. Each carries the app version, which only identifies accounts (see "Two facts about the data"). Removing them alone lifts normal-account PR-AUC to 0.119.
+- **The derived features and the other drops do the rest:** the sensor-variance summaries, the sensor and permission counts, the log transforms, and dropping `noise_a` and the other fingerprints. PR-AUC rises from 0.905 to 0.917 overall and from 0.119 to 0.130 on normal accounts. At the alert threshold, F2 on normal accounts rises from 0.16 to 0.19.
 
 ### What to expect on new data
 
@@ -293,7 +314,8 @@ The red cylinders are Redis streams, all in one Redis container.
 
 Each scored session has:
 - `session_id`, `account_id`;
-- `risk_score`, and `alert` = 1 when the score is at least the 0.249 threshold;
+- `risk_score`, and `alert` = 1 when the score is at least the 0.249 threshold or the record is too broken to trust;
+- `alert_reason`: `risk`, `broken_record` or empty;
 - `flags`: the broken fields, empty when the record is clean;
 - `latency_ms`: time from entering Redis to being scored;
 - `model_version`: when the model was trained.
@@ -301,6 +323,9 @@ Each scored session has:
 **Design decisions:**
 - **One parser for training and serving.** The scorer calls the same `build_features` as `src/train.py`, so features cannot drift between the two.
 - **A bad message is isolated.** A broken field is imputed and named in `flags`. A message that cannot be scored at all (not JSON, no `session_id`) goes to `sessions:dead` with the error, and the rest of its batch is scored.
+- **A record too broken to trust fails closed.** Imputed medians look like normal traffic, so a record stripped of its data would get a low score and pass: a session with nothing but a `session_id` scores 0.0006. When more than one model input had to be imputed (a broken sensor payload alone removes 13, missing permissions 11), the scorer sets `alert` = 1 and `alert_reason` = `broken_record`, for review. It stays in `scores` rather than `sessions:dead`, so every session still gets a decision.
+  - `sensor_consistency` is not counted, because it is missing in 4% of normal training sessions.
+  - One imputed input is still left to the model, so breaking a single strong field such as `handshake_ms` can still lower a score. The flag records it; in production I would alert on accounts whose flag rate rises.
 - **Micro-batches.** Measured in the container on my machine (Windows 11, Docker Desktop):
   - one model call per session: 2.6 ms, so one scorer manages at most ~380 sessions/s;
   - one call per batch of 100: 0.03 ms per session, so the model stops being the bottleneck;
@@ -327,13 +352,14 @@ make run
 This builds the image (1–2 minutes the first time), starts Redis, the scorer and the replay, then follows the logs. Expect (dates trimmed):
 
 ```
-scorer-1    | 16:18:49 scorer INFO model model.joblib loaded (trained 2026-12-03T14:35:46+00:00, alert threshold 0.249)
-scorer-1    | 16:18:49 scorer INFO consuming sessions as scorers/525709995c4e
-scorer-1    | 16:18:51 scorer WARNING session h_001175 scored with broken fields: ts_invalid
-scorer-1    | 16:18:52 scorer INFO progress: scored 1000 (alerts 46, broken fields 1), dead letters 0, waiting in stream 0
+scorer-1    | 05:29:27 scorer INFO model model.joblib loaded (trained 2026-12-03T14:35:46+00:00, alert threshold 0.249)
+scorer-1    | 05:29:27 scorer INFO consuming sessions as scorers/276ecf14b39a
+scorer-1    | 05:29:29 scorer WARNING session h_001175 scored with broken fields: ts_invalid
+scorer-1    | 05:29:31 scorer INFO progress: scored 1000 (alerts 46, 0 of them broken records; broken fields 1), dead letters 0, waiting in stream 0
+scorer-1    | 05:29:32 scorer WARNING session h_003290 too broken to trust its score (payload_invalid): alerted for review
 ...
-producer-1  | 16:19:09 producer INFO done: replayed 4430 sessions from stream_sessions.csv in 22.2 s
-scorer-1    | 16:19:11 scorer INFO caught up: scored 4430 (alerts 245, broken fields 8), dead letters 0, waiting in stream 0
+producer-1  | 05:29:48 producer INFO done: replayed 4430 sessions from stream_sessions.csv in 22.2 s
+scorer-1    | 05:29:50 scorer INFO caught up: scored 4430 (alerts 247, 2 of them broken records; broken fields 8), dead letters 0, waiting in stream 0
 ```
 
 Ctrl+C stops following the logs only (make prints `Interrupt`); the pipeline keeps running. Then:
@@ -354,10 +380,11 @@ lag: 0
 ```
 
 ```
-session_id,account_id,risk_score,alert,flags,latency_ms,model_version
-h_001023,acct_0029,4e-05,0,,6,2026-12-03T14:35:46+00:00
-h_003359,acct_0130,0.524283,1,,4,2026-12-03T14:35:46+00:00
-h_001175,acct_0017,0.998969,1,ts_invalid,3,2026-12-03T14:35:46+00:00
+session_id,account_id,risk_score,alert,alert_reason,flags,latency_ms,model_version
+h_001023,acct_0029,4e-05,0,,,3,2026-12-03T14:35:46+00:00
+h_003359,acct_0130,0.524283,1,risk,,3,2026-12-03T14:35:46+00:00
+h_001175,acct_0017,0.998969,1,risk,ts_invalid,3,2026-12-03T14:35:46+00:00
+h_003290,acct_0172,1.1e-05,1,broken_record,payload_invalid,3,2026-12-03T14:35:46+00:00
 ```
 
 Settings are environment variables, read by `src/config.py`. Under Docker, set them in `.env` (copy `.env.example`) or in the shell:
@@ -371,8 +398,8 @@ Settings are environment variables, read by `src/config.py`. Under Docker, set t
 Redis is not published on a host port, so nothing clashes with services already running on your machine.
 
 **Result:**
-- All 4,430 sessions are scored exactly once; 245 (5.5%) raise an alert.
-- The 8 malformed rows are scored and flagged; nothing goes to dead letters.
+- All 4,430 sessions are scored exactly once; 247 (5.6%) raise an alert: 245 for their risk score, 2 because their record is too broken to trust.
+- The 8 malformed rows are flagged. The 6 with one broken model input or a bad timestamp are scored by the model; the 2 with a truncated sensor payload are alerted for review. Nothing goes to dead letters.
 - Once the scorer is running, latency on my machine is 3 ms at the median and 5 ms at p99.
 - The first ~430 sessions wait 1–2 s, because the producer starts sending before the scorer has loaded the model. They queue in Redis and are not lost.
 
@@ -385,7 +412,7 @@ Each scenario is one make target. Scenarios 1 and 3 need the pipeline running (`
 Sends three messages: a record with broken fields, a truncated JSON message and a message without data.
 
 ```
-scorer WARNING session demo_broken_field scored with broken fields: ts_invalid;payload_invalid;numeric_invalid;ua_unparsed
+scorer WARNING session demo_broken_field too broken to trust its score (ts_invalid;payload_invalid;perms_invalid;numeric_invalid;ua_unparsed): alerted for review
 scorer ERROR message 1796316359908-0 sent to sessions:dead: JSONDecodeError('Unterminated string starting at: line 1 column 15 (char 14)')
 scorer ERROR message 1796316360190-0 sent to sessions:dead: KeyError('data')
 
@@ -398,8 +425,8 @@ scorer: Up 22 seconds
 ```
 
 **Conclusion:**
-- A record that can still be scored is scored and flagged.
-- One that cannot is kept in `sessions:dead` with its error and the original data, for inspection or replay.
+- A record with a broken field is still scored and flagged. This one has nothing but a `session_id` and a bad `retry_count`, so instead of passing with a low score it is alerted for review.
+- A message that cannot be read is kept in `sessions:dead` with its error and the original data, for inspection or replay.
 - The scorer keeps running.
 
 #### 2. The scorer crashes and falls behind: `make demo-lag`
@@ -408,16 +435,16 @@ Restarts the pipeline, kills the scorer 6 s into the replay while the producer k
 
 ```
 --- scorer killed, the replay goes on; sessions wait in Redis:
-sessions: 2530
-scores: 1162
+sessions: 2534
+scores: 1185
 pending: 1        (read by the scorer, never acknowledged)
-lag: 1369         (not read by anyone yet)
+lag: 1350         (not read by anyone yet)
 
 docker compose start scorer
-16:45:42.416 scorer INFO consuming sessions as scorers/d01c6d2a7e28
-16:45:42.607 scorer INFO progress: scored 1001 (alerts 62, broken fields 3), dead letters 0, waiting in stream 1103
-16:45:42.779 scorer INFO progress: scored 2001 (alerts 112, broken fields 6), dead letters 0, waiting in stream 138
-16:45:50.439 scorer INFO caught up: scored 3268 (alerts 189, broken fields 7), dead letters 0, waiting in stream 0
+05:31:16.708 scorer INFO consuming sessions as scorers/b4f7d918e13c
+05:31:16.897 scorer INFO progress: scored 1001 (alerts 63, 1 of them broken records; broken fields 3), dead letters 0, waiting in stream 1028
+05:31:17.072 scorer INFO progress: scored 2001 (alerts 114, 2 of them broken records; broken fields 6), dead letters 0, waiting in stream 64
+05:31:25.039 scorer INFO caught up: scored 3245 (alerts 191, 2 of them broken records; broken fields 7), dead letters 0, waiting in stream 0
 
 --- replay finished: sessions == scores and lag 0 means nothing was lost or scored twice:
 sessions: 4430
@@ -428,8 +455,8 @@ lag: 0
 
 **Conclusion:**
 - While no scorer runs, sessions wait in Redis.
-- On restart the scorer first re-reads the message it held when it was killed, then clears the backlog at ~6,000 sessions/s (1,000 in 0.17 s).
-- The counts match at the end: 1,162 + 3,268 = 4,430, so nothing was lost or duplicated.
+- On restart the scorer first re-reads the message it held when it was killed, then clears the backlog at ~6,000 sessions/s (1,000 in 0.18 s).
+- The counts match at the end: 1,185 + 3,245 = 4,430, so nothing was lost or duplicated.
 
 #### 3. The model will not load: `make demo-no-model`
 
@@ -453,14 +480,14 @@ lag: 0
 #### 4. More scorers: `docker compose up --build --detach --scale scorer=3` (after `make down`)
 
 ```
-scorer-1  | scorer INFO caught up: scored 1241 (alerts 70, broken fields 2), dead letters 0, waiting in stream 0
-scorer-3  | scorer INFO caught up: scored 1385 (alerts 73, broken fields 3), dead letters 0, waiting in stream 0
-scorer-2  | scorer INFO caught up: scored 1804 (alerts 102, broken fields 3), dead letters 0, waiting in stream 0
+scorer-2  | scorer INFO caught up: scored 1845 (alerts 102, 1 of them broken records; broken fields 6), dead letters 0, waiting in stream 0
+scorer-3  | scorer INFO caught up: scored 1358 (alerts 90, 0 of them broken records; broken fields 1), dead letters 0, waiting in stream 0
+scorer-1  | scorer INFO caught up: scored 1227 (alerts 55, 1 of them broken records; broken fields 1), dead letters 0, waiting in stream 0
 ```
 
 **Conclusion:**
-- The consumer group splits the stream with no code change: 1,241 + 1,385 + 1,804 = 4,430 sessions.
-- 245 alerts in total, the same as with one scorer, and every session is scored once.
+- The consumer group splits the stream with no code change: 1,845 + 1,358 + 1,227 = 4,430 sessions.
+- 247 alerts in total, the same as with one scorer, and every session is scored once.
 
 ### What I would add before production
 
@@ -498,7 +525,7 @@ The commands are in "How to run" at the top. This section shows how each require
 **Tested on two machines:**
 - **A MacBook with Apple M2** (arm64, Docker Desktop), from a fresh `git clone`, following "How to run" alone. The image built from scratch, the replay scored 4,430 of 4,430 sessions, the three failure demos gave the results shown in Part 2, and retraining reproduced the numbers in Part 1.
 - **My Windows 11 machine** (x86-64, Git Bash, Docker Desktop), with the image rebuilt without cache. Same results.
-- **The tests**, in a clean `python:3.13.11-slim` container with both lock files installed: 21 pass.
+- **The tests**, in a clean `python:3.13.11-slim` container with both lock files installed: 27 pass.
 
 **What this found and fixed:**
 - **The first build on the Mac failed** with `image "session-scorer:local": already exists`. Both services built the same Dockerfile under one image name, in parallel. On my machine the build cache hid the race. Fix: no shared image name, so each service tags its own image.
@@ -515,5 +542,5 @@ The commands are in "How to run" at the top. This section shows how each require
 Where the assignment left a choice open, I assumed:
 - **File order is arrival order.** The file is sorted by `event_ts`, and the producer sends it in that order at a fixed rate (200 sessions/s by default). The real gaps between sessions (two months of traffic) are not replayed.
 - **`risk_score` is the model's probability that the session is suspicious.** `alert` uses the threshold from Part 1; its precision floor of 0.5 is my choice, not a business requirement.
-- **A record with a broken field is still scored**, with the field imputed and named in `flags`, rather than rejected. Only a message that cannot be scored at all goes to `sessions:dead`.
+- **A record with one broken model input is still scored**, with the input imputed and named in `flags`, rather than rejected. A record missing more inputs is alerted for review, because its score cannot be trusted; I assumed a reviewer looks at alerts. Only a message that cannot be scored at all goes to `sessions:dead`.
 - **"A scored output we can inspect"** is the Redis stream `scores`, exported to `output/scores.csv` by `make scores`.
