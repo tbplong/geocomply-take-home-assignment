@@ -5,7 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
-MODEL_PATH = Path(os.environ.get("MODEL_PATH", ROOT / "models" / "model.joblib"))
+MODEL_PATH = ROOT / os.environ.get("MODEL_PATH", "models/model.joblib")  # relative to ROOT; an absolute path is kept
 STREAM_CSV = ROOT / "stream_sessions.csv"
 REPLAY_RATE = float(os.environ.get("REPLAY_RATE", "200"))  # sessions per second; 0 = as fast as possible
 

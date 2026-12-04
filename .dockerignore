@@ -6,3 +6,4 @@ output
 reports
 sessions_train.csv
 *.ipynb
+.env

@@ -1,6 +1,6 @@
 # Session risk scoring
 
-Scores app sessions for suspicious activity. Part 1 (the model) and Part 2 (the streaming pipeline) are done. Part 3 (clean-machine checks) is in progress.
+Scores app sessions for suspicious activity. Part 1 is the model, Part 2 the streaming pipeline, Part 3 how it is made runnable and where it was tested.
 
 ## How to run
 
@@ -24,7 +24,7 @@ cd geocomply-take-home-assignment
 make run
 ```
 
-The first run builds the image (1–2 minutes). The pipeline then replays the 4,430 sessions of `stream_sessions.csv` at 200 per second (about 25 s) and follows the logs. It works when the log ends with:
+The first run builds the image: it downloads the base images and Python wheels, so it needs internet access and takes 1–2 minutes. Later runs reuse them. The pipeline then replays the 4,430 sessions of `stream_sessions.csv` at 200 per second (about 25 s) and follows the logs. It works when the log ends with:
 
 ```
 producer-1  | ... producer INFO done: replayed 4430 sessions from stream_sessions.csv in 22.2 s
@@ -42,19 +42,34 @@ make scores    # expect: wrote output/scores.csv: 4430 sessions
 
 `output/scores.csv` has one row per session: `session_id`, `risk_score`, `alert` and more (see "Running it" in Part 2).
 
-**3.1. Demo Scenarios**
-See Part 2: Failure scenarios for more details 
- ```bash
-make demo-bad-record # a bad record is scored and flagged, unreadable to session:dead
-make demo-lag # kill the scorer
-make demo-no-model # ML model not loaded
- ```
+**3.1. Failure demos (optional)**
+
+Run them while the pipeline is up. Part 2, "Failure scenarios", shows the expected output of each.
+
+```bash
+make demo-bad-record   # a broken record is scored and flagged; an unreadable one goes to sessions:dead
+make demo-lag          # restarts the pipeline, kills the scorer mid-replay: nothing is lost or scored twice
+make demo-no-model     # a scorer whose model will not load exits; the sessions wait in Redis
+```
+
+`make demo-lag` restarts the pipeline, so a `make run` log open in another terminal ends there (exit code 143: the containers were stopped). Run `make logs` in that terminal to keep watching.
 
 **4. Stop**
 
 ```bash
 make down      # stops everything and deletes the stream data
 ```
+
+**Change a setting (optional)**
+
+Every setting has a default, so the steps above need no configuration. To change one:
+
+```bash
+cp .env.example .env    # then edit .env: it lists every variable with its default
+make run                # docker compose, and so make, reads .env
+```
+
+A variable set in the shell wins over `.env`, e.g. `REPLAY_RATE=0 make run` replays as fast as possible.
 
 **Retrain the model (optional)**
 
@@ -64,7 +79,7 @@ The pipeline does not need this. Needs Python 3.13 (built with 3.13.11):
 python3 -m venv .venv                  # Windows: python -m venv .venv
 source .venv/bin/activate              # Windows Git Bash: source .venv/Scripts/activate
 pip install -r requirements.txt
-python -m src.train 
+python -m src.train
 ```
 
 It works when it prints the cross-validation table (`pr_auc_mean 0.9174 0.1299`, threshold 0.2491) and ends with `saved .../models/model.joblib, and results.csv, coefficients.csv, evaluation.png in .../reports`. The next `make run` rebuilds the image with the new model.
@@ -99,7 +114,7 @@ f2_mean              0.8694           0.1913
 ...
 ```
 
-### Read the EDA notebook for the details, decisions and evidence behind it. Connect it to the .venv kernel to reproduce the results.
+**The EDA notebook (`eda.ipynb`) has the details, decisions and evidence behind the model.** Connect it to the .venv kernel to reproduce the results.
 
 ## Repository layout
 
@@ -125,6 +140,7 @@ f2_mean              0.8694           0.1913
 ├── reports/                   results.csv, coefficients.csv, evaluation.png, feature_check.png, experiments_normal_accounts.csv
 ├── Dockerfile                 image of the producer and the scorer
 ├── docker-compose.yml         Redis + scorer + producer
+├── .env.example               every setting with its default (copy to .env to change one)
 ├── Makefile                   run, status, scores, down and the failure demos
 ├── requirements.in            direct dependencies of the pipeline and training
 ├── requirements.txt           lock generated from requirements.in (the Docker image installs this)
@@ -344,13 +360,13 @@ h_003359,acct_0130,0.524283,1,,4,2026-12-03T14:35:46+00:00
 h_001175,acct_0017,0.998969,1,ts_invalid,3,2026-12-03T14:35:46+00:00
 ```
 
-Settings are environment variables:
+Settings are environment variables, read by `src/config.py`. Under Docker, set them in `.env` (copy `.env.example`) or in the shell:
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `REPLAY_RATE` | `200` | Sessions replayed per second; `0` = as fast as possible (`REPLAY_RATE=0 make run`) |
-| `REDIS_URL` | `redis://localhost:6379/0` | Compose sets it to its own Redis |
-| `MODEL_PATH` | `models/model.joblib` | The artifact the scorer loads |
+| `MODEL_PATH` | `models/model.joblib` | The artifact the scorer loads, relative to the project root. Under Docker it must be in `models/` when the image is built |
+| `REDIS_URL` | `redis://localhost:6379/0` | Only used outside Docker. Compose always points the scorer, producer and export at its own Redis |
 
 Redis is not published on a host port, so nothing clashes with services already running on your machine.
 
@@ -420,7 +436,7 @@ lag: 0
 Stops the scorer, sends one session, starts a scorer pointed at a missing model file, then brings the normal scorer back.
 
 ```
-scorer CRITICAL cannot load model models/missing.joblib: FileNotFoundError(2, 'No such file or directory'). Exiting; sessions stay queued in Redis.
+scorer CRITICAL cannot load model /app/models/missing.joblib: FileNotFoundError(2, 'No such file or directory'). Exiting; sessions stay queued in Redis.
 --- the scorer exited with code 1
 --- no working scorer: the new session waits (lag 1):
 lag: 1
@@ -460,3 +476,44 @@ The pipeline handles the failures above, but it is built for a demo. In order of
 | Feedback loop | Nothing happens after scoring. | Join confirmed labels to scores by `session_id` and `model_version`, measure real precision and recall, review the threshold with the business, retrain. |
 | Model release | The model is baked into the image; a new model means a new image. | A model registry; a checksum check before loading, since a joblib file is a pickle and loading an untrusted one runs code; shadow-score a new model before switching. |
 | Security | Redis has no password; it is reachable only inside the compose network. | Redis authentication and TLS, credentials from a secret store. |
+
+## Part 3: Making it runnable
+
+The commands are in "How to run" at the top. This section shows how each requirement is met and what testing on other machines found.
+
+| Requirement | How it is met |
+|---|---|
+| Trained model in the repo | `models/model.joblib` is committed and copied into the image. Nothing is retrained to run the pipeline. |
+| Makefile, documented | The targets are used in "How to run" and Part 2; `make help` lists them all. |
+| Pinned dependencies | `requirements.txt` and `requirements-optional.txt` pin every package, including indirect ones (generated by `uv pip compile` from the `.in` files). Base images are pinned too: `python:3.13.11-slim`, `redis:7.4.12-alpine`. |
+| Runtime and prerequisites | Python 3.13.11 inside the image, so the host needs only Docker with Compose v2, git, make and a Unix shell. Retraining needs Python 3.13 on the host. |
+| No absolute paths | Every path is relative to the project root (`ROOT` in `src/config.py`). |
+| No hard-coded hosts, ports or credentials | `REDIS_URL`, `MODEL_PATH` and `REPLAY_RATE` come from the environment, with defaults in `.env.example`. Inside Compose, Redis is reached by its service name, and it is not published on a host port, so nothing clashes with the host. There are no credentials. |
+
+**Design choices:**
+- **Docker for everything the pipeline runs**, so the grader's Python version and installed packages do not matter.
+- **The image runs as a non-root user** and carries only the pipeline and training dependencies (790 MB). The notebooks and tests stay out.
+- **Redis keeps data in memory only**, so every `make run` starts from an empty stream and gives the same counts.
+
+**Tested on two machines:**
+- **A MacBook with Apple M2** (arm64, Docker Desktop), from a fresh `git clone`, following "How to run" alone. The image built from scratch, the replay scored 4,430 of 4,430 sessions, the three failure demos gave the results shown in Part 2, and retraining reproduced the numbers in Part 1.
+- **My Windows 11 machine** (x86-64, Git Bash, Docker Desktop), with the image rebuilt without cache. Same results.
+- **The tests**, in a clean `python:3.13.11-slim` container with both lock files installed: 21 pass.
+
+**What this found and fixed:**
+- **The first build on the Mac failed** with `image "session-scorer:local": already exists`. Both services built the same Dockerfile under one image name, in parallel. On my machine the build cache hid the race. Fix: no shared image name, so each service tags its own image.
+- **`make help` used `sed '\t'`**, which macOS sed does not understand. It now uses `awk`.
+- **A Windows checkout gets CRLF line endings.** make still runs the Makefile correctly with them, so no change was needed.
+
+**Known limits:**
+- **On Windows, make needs Git Bash or WSL.** From PowerShell or cmd it uses cmd.exe, and the recipes fail.
+- **`make demo-lag` relies on timing.** It kills the scorer 6 s into a 200 sessions/s replay. With `REPLAY_RATE=0` the replay ends before the kill, so the demo shows no lag.
+- **The first build downloads the base images and Python wheels**, so it needs internet access and takes 1–2 minutes.
+
+## Assumptions
+
+Where the assignment left a choice open, I assumed:
+- **File order is arrival order.** The file is sorted by `event_ts`, and the producer sends it in that order at a fixed rate (200 sessions/s by default). The real gaps between sessions (two months of traffic) are not replayed.
+- **`risk_score` is the model's probability that the session is suspicious.** `alert` uses the threshold from Part 1; its precision floor of 0.5 is my choice, not a business requirement.
+- **A record with a broken field is still scored**, with the field imputed and named in `flags`, rather than rejected. Only a message that cannot be scored at all goes to `sessions:dead`.
+- **"A scored output we can inspect"** is the Redis stream `scores`, exported to `output/scores.csv` by `make scores`.

@@ -2,9 +2,10 @@
 x-app: &app
   build: .  # no shared `image:` name: both services build in parallel and would race to tag it
   init: true  # PID 1 that forwards stop signals, so `docker compose down` is instant
-  environment:
-    REDIS_URL: redis://redis:6379/0
+  environment:  # set in .env (see .env.example) or the shell; defaults as in src/config.py
+    REDIS_URL: redis://redis:6379/0  # always this compose's Redis
     REPLAY_RATE: ${REPLAY_RATE:-200}
+    MODEL_PATH: ${MODEL_PATH:-models/model.joblib}
   depends_on:
     redis:
       condition: service_healthy
