@@ -184,7 +184,7 @@ Structured columns:
   - `noise_b`, `noise_c`, `session_duration_s`, `scan_duration_ms`, the `battery_level` value and the three categoricals: no signal;
   - `hour_of_day`: it disagrees with `event_ts` at random.
 
-The full list of the 32 model inputs and where each comes from is in `eda.ipynb`, Section 7.
+The full list of the 32 model inputs (31 features plus the imputer's missing flag for `sensor_consistency`) and where each comes from is in `eda.ipynb`, Section 7.
 
 **Model:** median imputation with a missing-value indicator → standardisation → logistic regression with scikit-learn defaults and no tuning. Gradient boosting on the same features did worse on unseen accounts, especially normal ones (see "What I tried"), so I kept the simpler model.
 
