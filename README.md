@@ -42,6 +42,14 @@ make scores    # expect: wrote output/scores.csv: 4430 sessions
 
 `output/scores.csv` has one row per session: `session_id`, `risk_score`, `alert` and more (see "Running it" in Part 2).
 
+**3.1. Demo Scenarios**
+See Part 2: Failure scenarios for more details 
+ ```bash
+make demo-bad-record # a bad record is scored and flagged, unreadable to session:dead
+make demo-lag # kill the scorer
+make demo-no-model # ML model not loaded
+ ```
+
 **4. Stop**
 
 ```bash
