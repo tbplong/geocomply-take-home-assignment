@@ -1,7 +1,6 @@
 # Redis, one scorer and a one-shot replay of stream_sessions.csv. Started by `make run` (README, "How to run").
 x-app: &app
-  build: .
-  image: session-scorer:local
+  build: .  # no shared `image:` name: both services build in parallel and would race to tag it
   init: true  # PID 1 that forwards stop signals, so `docker compose down` is instant
   environment:
     REDIS_URL: redis://redis:6379/0

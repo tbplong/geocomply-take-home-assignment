@@ -48,7 +48,20 @@ make scores    # expect: wrote output/scores.csv: 4430 sessions
 make down      # stops everything and deletes the stream data
 ```
 
-`make help` lists every target, including the failure demos in Part 2. To retrain or run the tests without Docker, see Part 1.
+**Retrain the model (optional)**
+
+The pipeline does not need this. Needs Python 3.13 (built with 3.13.11):
+
+```bash
+python3 -m venv .venv                  # Windows: python -m venv .venv
+source .venv/bin/activate              # Windows Git Bash: source .venv/Scripts/activate
+pip install -r requirements.txt
+python -m src.train 
+```
+
+It works when it prints the cross-validation table (`pr_auc_mean 0.9174 0.1299`, threshold 0.2491) and ends with `saved .../models/model.joblib, and results.csv, coefficients.csv, evaluation.png in .../reports`. The next `make run` rebuilds the image with the new model.
+
+`make help` lists every target, including the failure demos in Part 2. To run the tests, see Part 1.
 
 ## Part 1: Training
 
@@ -102,7 +115,7 @@ f2_mean              0.8694           0.1913
 ├── models/
 │   └── model.joblib           trained model + feature list + threshold
 ├── reports/                   results.csv, coefficients.csv, evaluation.png, feature_check.png, experiments_normal_accounts.csv
-├── Dockerfile                 one image for the producer and the scorer
+├── Dockerfile                 image of the producer and the scorer
 ├── docker-compose.yml         Redis + scorer + producer
 ├── Makefile                   run, status, scores, down and the failure demos
 ├── requirements.in            direct dependencies of the pipeline and training
